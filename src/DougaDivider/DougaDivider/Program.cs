@@ -68,18 +68,16 @@ var videoDirectory = Path.GetDirectoryName(videoPath) ?? Environment.CurrentDire
 var videoFileNameWithoutExtension = Path.GetFileNameWithoutExtension(videoPath);
 var videoExtension = Path.GetExtension(videoPath);
 var outputDirectory = Path.Combine(videoDirectory, videoFileNameWithoutExtension);
-var encodeProfile = "libx264 preset=slower crf=16, aac 256k";
-var maxConcurrency = parseResult.MaxConcurrency ?? GetDefaultMaxConcurrency();
+var encodeProfile = "x264 precise cut, target around source bitrate (~389k total)";
 
 Directory.CreateDirectory(outputDirectory);
 
 Console.WriteLine($"ffmpeg: {ffmpegPath}");
 Console.WriteLine($"Encode profile: {encodeProfile}");
-Console.WriteLine($"Max concurrency: {maxConcurrency}");
+Console.WriteLine("Execution mode: serial");
 
-var exitCode = await ProcessInstructionsAsync(
+var exitCode = ProcessInstructions(
 	instructions,
-	maxConcurrency,
 	videoPath,
 	videoFileNameWithoutExtension,
 	videoExtension,
@@ -95,9 +93,8 @@ if (exitCode != 0)
 Console.WriteLine("Completed.");
 return 0;
 
-static async Task<int> ProcessInstructionsAsync(
+static int ProcessInstructions(
 	List<SplitInstruction> instructions,
-	int maxConcurrency,
 	string videoPath,
 	string videoFileNameWithoutExtension,
 	string videoExtension,
@@ -106,63 +103,39 @@ static async Task<int> ProcessInstructionsAsync(
 	string encodeProfile)
 {
 	using var cts = new CancellationTokenSource();
-	using var semaphore = new SemaphoreSlim(maxConcurrency);
 	var firstFailure = default(SegmentFailure?);
-	var failureLock = new object();
 
 	Console.CancelKeyPress += OnCancelKeyPress;
 
 	try
 	{
-		var tasks = instructions.Select(async instruction =>
+		foreach (var instruction in instructions)
 		{
-			try
+			if (cts.IsCancellationRequested)
 			{
-				await semaphore.WaitAsync(cts.Token);
-			}
-			catch (OperationCanceledException)
-			{
-				return;
+				break;
 			}
 
-			try
+			var outputFileName = $"{videoFileNameWithoutExtension}sh{instruction.NumberText}{videoExtension}";
+			var outputPath = Path.Combine(outputDirectory, outputFileName);
+			var segmentDuration = instruction.End - instruction.Start;
+			var stopwatch = Stopwatch.StartNew();
+			LogInfo($"[Segment #{instruction.Number}] Start {ToHhMmSs(instruction.Start)} - {ToHhMmSs(instruction.End)} ({FormatDuration(segmentDuration)}) => {outputPath}");
+
+			var ffmpegArgs = BuildFfmpegArgs(videoPath, instruction.Start, instruction.End, encodeProfile, outputPath);
+			var result = RunFfmpeg(ffmpegPath, ffmpegArgs, cts.Token, instruction.Number, segmentDuration);
+			stopwatch.Stop();
+
+			if (result.ExitCode != 0)
 			{
-				if (cts.IsCancellationRequested)
-				{
-					return;
-				}
-
-				var outputFileName = $"{videoFileNameWithoutExtension}sh{instruction.NumberText}{videoExtension}";
-				var outputPath = Path.Combine(outputDirectory, outputFileName);
-				var segmentDuration = instruction.End - instruction.Start;
-				var stopwatch = Stopwatch.StartNew();
-				LogInfo($"[Segment #{instruction.Number}] Start {ToHhMmSs(instruction.Start)} - {ToHhMmSs(instruction.End)} ({FormatDuration(segmentDuration)}) => {outputPath}");
-
-				var ffmpegArgs = BuildFfmpegArgs(videoPath, instruction.Start, instruction.End, encodeProfile, outputPath);
-				var result = await RunFfmpegAsync(ffmpegPath, ffmpegArgs, cts.Token, instruction.Number, segmentDuration);
-				stopwatch.Stop();
-
-				if (result.ExitCode != 0)
-				{
-					LogError($"[Segment #{instruction.Number}] Failed (exit={result.ExitCode}) after {FormatDuration(stopwatch.Elapsed)}");
-					lock (failureLock)
-					{
-						firstFailure ??= new SegmentFailure(instruction.Number, ffmpegArgs, result.ExitCode, result.StdOut, result.StdErr);
-					}
-
-					cts.Cancel();
-					return;
-				}
-
-				LogInfo($"[Segment #{instruction.Number}] End ({FormatDuration(stopwatch.Elapsed)}) => {outputPath}");
+				LogError($"[Segment #{instruction.Number}] Failed (exit={result.ExitCode}) after {FormatDuration(stopwatch.Elapsed)}");
+				firstFailure ??= new SegmentFailure(instruction.Number, ffmpegArgs, result.ExitCode, result.StdOut, result.StdErr);
+				cts.Cancel();
+				break;
 			}
-			finally
-			{
-				semaphore.Release();
-			}
-		});
 
-		await Task.WhenAll(tasks);
+			LogInfo($"[Segment #{instruction.Number}] End ({FormatDuration(stopwatch.Elapsed)}) => {outputPath}");
+		}
 	}
 	finally
 	{
@@ -201,7 +174,7 @@ static async Task<int> ProcessInstructionsAsync(
 	}
 }
 
-static async Task<FfmpegRunResult> RunFfmpegAsync(
+static FfmpegRunResult RunFfmpeg(
 	string ffmpegPath,
 	string ffmpegArgs,
 	CancellationToken cancellationToken,
@@ -213,7 +186,7 @@ static async Task<FfmpegRunResult> RunFfmpegAsync(
 		FileName = ffmpegPath,
 		Arguments = ffmpegArgs,
 		RedirectStandardError = true,
-		RedirectStandardOutput = true,
+		RedirectStandardOutput = false,
 		UseShellExecute = false,
 		CreateNoWindow = true,
 	};
@@ -253,50 +226,50 @@ static async Task<FfmpegRunResult> RunFfmpegAsync(
 		var stdOutBuilder = new StringBuilder();
 		var stdErrBuilder = new StringBuilder();
 		var latestOutTime = TimeSpan.Zero;
+		var lastLoggedProgressSecond = -1;
 
-		var stdOutTask = Task.Run(async () =>
+		void LogProgressIfNeeded(string stage, bool force = false)
 		{
-			while (true)
+			var currentSecond = (int)Math.Floor(latestOutTime.TotalSeconds);
+			if (!force && currentSecond <= lastLoggedProgressSecond)
 			{
-				var line = await process.StandardOutput.ReadLineAsync();
-				if (line is null)
-				{
-					break;
-				}
-
-				stdOutBuilder.AppendLine(line);
-
-				if (TryParseProgressOutTime(line, out var outTime))
-				{
-					latestOutTime = outTime;
-					LogProgressEvent(segmentNumber, latestOutTime, segmentDuration, "out_time");
-					continue;
-				}
-
-				if (line.StartsWith("progress=", StringComparison.Ordinal))
-				{
-					var progressState = line["progress=".Length..];
-					LogProgressEvent(segmentNumber, latestOutTime, segmentDuration, progressState);
-				}
+				return;
 			}
-		});
 
-		var stdErrTask = Task.Run(async () =>
+			lastLoggedProgressSecond = currentSecond;
+			LogProgressEvent(segmentNumber, latestOutTime, segmentDuration, stage);
+		}
+
+		while (true)
 		{
-			while (true)
+			var line = process.StandardError.ReadLine();
+			if (line is null)
 			{
-				var line = await process.StandardError.ReadLineAsync();
-				if (line is null)
-				{
-					break;
-				}
-
-				stdErrBuilder.AppendLine(line);
+				break;
 			}
-		});
 
-		await process.WaitForExitAsync(CancellationToken.None);
-		await Task.WhenAll(stdOutTask, stdErrTask);
+			stdErrBuilder.AppendLine(line);
+
+			if (TryParseProgressOutTime(line, out var outTime))
+			{
+				latestOutTime = outTime;
+				LogProgressIfNeeded("out_time");
+				continue;
+			}
+
+			if (line.StartsWith("progress=", StringComparison.Ordinal))
+			{
+				var progressState = line["progress=".Length..];
+				LogProgressIfNeeded(progressState, force: string.Equals(progressState, "end", StringComparison.Ordinal));
+			}
+		}
+
+		process.WaitForExit();
+
+		if (latestOutTime > TimeSpan.Zero)
+		{
+			LogProgressIfNeeded("final", force: true);
+		}
 
 		return new FfmpegRunResult(process.ExitCode, stdOutBuilder.ToString(), stdErrBuilder.ToString());
 	}
@@ -305,9 +278,10 @@ static async Task<FfmpegRunResult> RunFfmpegAsync(
 static string BuildFfmpegArgs(string videoPath, TimeSpan start, TimeSpan end, string encodeProfile, string outputPath)
 {
 	_ = encodeProfile;
+	var duration = end - start;
 	return
-		$"-y -v error -nostats -progress pipe:1 -i \"{videoPath}\" -ss {ToFfmpegTime(start)} -to {ToFfmpegTime(end)} " +
-		$"-c:v libx264 -preset slower -crf 16 -pix_fmt yuv420p -c:a aac -b:a 256k -movflags +faststart \"{outputPath}\"";
+		$"-y -v error -nostats -progress pipe:2 -i \"{videoPath}\" -ss {ToFfmpegTime(start)} -t {ToFfmpegTime(duration)} " +
+		$"-c:v libx264 -preset veryfast -b:v 320k -maxrate 360k -bufsize 720k -pix_fmt yuv420p -c:a aac -b:a 64k -ac 2 -movflags +faststart \"{outputPath}\"";
 }
 
 static bool TryParseProgressOutTime(string line, out TimeSpan outTime)
@@ -365,27 +339,18 @@ static string FormatDuration(TimeSpan value)
 
 static void LogInfo(string message)
 {
-	Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {message}");
+	lock (LogSync.Lock)
+	{
+		Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {message}");
+	}
 }
 
 static void LogError(string message)
 {
-	Console.Error.WriteLine($"[{DateTime.Now:HH:mm:ss}] {message}");
-}
-
-static int GetDefaultMaxConcurrency()
-{
-	return Math.Max(2, Math.Min(Environment.ProcessorCount / 2, 8));
-}
-
-static int ParseMaxConcurrency(string value)
-{
-	if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) || parsed < 1)
+	lock (LogSync.Lock)
 	{
-		throw new InvalidOperationException("--max-concurrency must be an integer greater than or equal to 1.");
+		Console.Error.WriteLine($"[{DateTime.Now:HH:mm:ss}] {message}");
 	}
-
-	return parsed;
 }
 
 static ParseArgumentsResult ParseArguments(string[] args)
@@ -396,7 +361,6 @@ static ParseArgumentsResult ParseArguments(string[] args)
 	}
 
 	string? ffmpegPath = null;
-	int? maxConcurrency = null;
 	var positional = new List<string>();
 
 	for (var index = 0; index < args.Length; index++)
@@ -421,17 +385,6 @@ static ParseArgumentsResult ParseArguments(string[] args)
 			continue;
 		}
 
-		if (string.Equals(arg, "--max-concurrency", StringComparison.OrdinalIgnoreCase))
-		{
-			if (index + 1 >= args.Length)
-			{
-				throw new InvalidOperationException("Missing value for --max-concurrency.");
-			}
-
-			maxConcurrency = ParseMaxConcurrency(args[++index]);
-			continue;
-		}
-
 		if (arg.StartsWith('-', StringComparison.Ordinal) && positional.Count == 0)
 		{
 			throw new InvalidOperationException($"Unknown option: {arg}");
@@ -445,7 +398,7 @@ static ParseArgumentsResult ParseArguments(string[] args)
 		throw new InvalidOperationException("Expected <video-file-path> and <split-instruction-file-path>.");
 	}
 
-	return new ParseArgumentsResult(false, positional[0], positional[1], ffmpegPath, maxConcurrency);
+	return new ParseArgumentsResult(false, positional[0], positional[1], ffmpegPath);
 }
 
 static void PrintUsage()
@@ -454,7 +407,6 @@ static void PrintUsage()
 	Console.WriteLine();
 	Console.WriteLine("Options:");
 	Console.WriteLine("  -f, --ffmpeg-path <PATH>  Path to ffmpeg.exe (default: app directory, then PATH)");
-	Console.WriteLine("  --max-concurrency <N>     Number of segments to process in parallel (default: auto)");
 	Console.WriteLine("  -h, --help                Show this help");
 }
 
@@ -616,7 +568,11 @@ static string ToHhMmSs(TimeSpan time)
 	return $"{hours:D2}:{time.Minutes:D2}:{time.Seconds:D2}";
 }
 
-internal sealed record ParseArgumentsResult(bool ShowHelp, string? VideoPath, string? InstructionPath, string? FfmpegPath, int? MaxConcurrency = null);
+internal sealed record ParseArgumentsResult(bool ShowHelp, string? VideoPath, string? InstructionPath, string? FfmpegPath);
 internal sealed record SegmentFailure(int Number, string Args, int ExitCode, string StdOut, string StdErr);
 internal sealed record FfmpegRunResult(int ExitCode, string StdOut, string StdErr);
 internal sealed record SplitInstruction(int Number, string NumberText, TimeSpan Start, TimeSpan End);
+internal static class LogSync
+{
+	internal static readonly object Lock = new();
+}

@@ -68,10 +68,10 @@ src/DougaDivider/DougaDivider/bin/Release/net11.0/win-x64/publish/
 オプション:
 
 - `-f`, `--ffmpeg-path <PATH>`: `ffmpeg.exe` のパスを明示指定
-- `--max-concurrency <N>`: 分割セグメントの同時処理数を指定
+- `--max-concurrency <N>`: 分割セグメントの同時処理数を指定 (`1..2`)
 - `-h`, `--help`: ヘルプ表示
 
-`--max-concurrency` 未指定時は CPU コア数をもとに自動設定します。
+`--max-concurrency` 未指定時は `1` で実行します。
 
 ## 分割指示ファイル形式
 
@@ -97,13 +97,14 @@ Markdown表のうち、以下の形式の行を読み取ります。
 
 分割時は再エンコードを行います (MP4向け高画質設定)。
 
-- Video: `libx264 -preset slower -crf 16 -pix_fmt yuv420p`
+- Video: `libx264 -preset medium -crf 16 -pix_fmt yuv420p`
 - Audio: `aac -b:a 256k`
 - MP4最適化: `-movflags +faststart`
 
 ## 並行処理
 
 - 分割処理は並行実行されます。
+- 同時実行数は最大 2 です。
 - 1つのセグメントで失敗すると即時停止します。
 - 高負荷環境では `--max-concurrency` を小さくしてください。
 
@@ -111,5 +112,5 @@ Markdown表のうち、以下の形式の行を読み取ります。
 
 - 各セグメントの開始時に、セグメント番号・切り出し範囲・出力先を表示します。
 - 各セグメントの終了時に、成功/失敗と処理時間を表示します。
-- 可能な場合は ffmpeg の進捗イベントごとに途中経過を表示します。
+- 可能な場合は ffmpeg の進捗イベントから 1 秒ごとに途中経過を表示します。
 	- 表示内容: 進捗率、経過時間、セグメント総時間、進捗ステート
