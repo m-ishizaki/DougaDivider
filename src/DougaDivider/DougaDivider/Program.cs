@@ -68,7 +68,7 @@ var videoDirectory = Path.GetDirectoryName(videoPath) ?? Environment.CurrentDire
 var videoFileNameWithoutExtension = Path.GetFileNameWithoutExtension(videoPath);
 var videoExtension = Path.GetExtension(videoPath);
 var outputDirectory = Path.Combine(videoDirectory, videoFileNameWithoutExtension);
-var encodeProfile = "x264 precise cut, target around source bitrate (~389k total)";
+var encodeProfile = "stream copy (video/audio passthrough, fastest)";
 
 Directory.CreateDirectory(outputDirectory);
 
@@ -281,7 +281,7 @@ static string BuildFfmpegArgs(string videoPath, TimeSpan start, TimeSpan end, st
 	var duration = end - start;
 	return
 		$"-y -v error -nostats -progress pipe:2 -i \"{videoPath}\" -ss {ToFfmpegTime(start)} -t {ToFfmpegTime(duration)} " +
-		$"-c:v libx264 -preset veryfast -b:v 320k -maxrate 360k -bufsize 720k -pix_fmt yuv420p -c:a aac -b:a 64k -ac 2 -movflags +faststart \"{outputPath}\"";
+		$"-map 0 -c copy -avoid_negative_ts make_zero \"{outputPath}\"";
 }
 
 static bool TryParseProgressOutTime(string line, out TimeSpan outTime)
