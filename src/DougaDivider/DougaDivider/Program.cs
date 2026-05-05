@@ -542,7 +542,7 @@ static List<SplitInstruction> LoadInstructions(string instructionPath)
 				$"Invalid continuity at #{number}: expected start {ToHhMmSs(previousEnd.Value)} but was {ToHhMmSs(start)}.");
 		}
 
-		var numberText = match.Groups["num"].Value;
+		var numberText = number.ToString("D2", CultureInfo.InvariantCulture);
 		results.Add(new SplitInstruction(number, numberText, start, end));
 		previousEnd = end;
 	}
